@@ -276,7 +276,7 @@ root 的一次性設定**——clink 遷移 + gpio 群組、docker 群組、udis
 | 差異 | 理由 |
 | --- | --- |
 | 隱含 `--no-launch` | 絕不碰階段 C，也就不會去搶 launcher 的鎖 |
-| 跳過常駐服務 | `install_services.sh` 是**無條件 restart**，每天呼叫等於每天重啟 heartbeat / alarm-controller / board-server / button。那一項由開機時的 `update_booster` 負責（`nssms-reboot` 每 5 天，最壞 5 天內收斂） |
+| 常駐服務只跑 `--policy-off` | `install_services.sh` 的完整安裝是**無條件 restart**，每天呼叫等於每天重啟 heartbeat / alarm-controller / board-server / button，所以新增、更新常駐服務仍由開機時的 `update_booster` 負責（`nssms-reboot` 每 5 天，最壞 5 天內收斂）。每日補裝只呼叫 `install_services.sh --policy-off`（scheduler v0.129.0 起）：停用並移除依船策略停用的服務，不安裝、不 restart，其他服務不碰 —— 岸端停用一支常駐服務約一天內生效。恢復仍只在開機。scheduler 太舊不認得這個旗標時照舊略過 |
 | 跳過 `health_check.py` | 它會跑 pytest 與一次真正的 SFTP 連線測試，對每日排程太重 |
 | 不寫 transcript | 改由 unit 外層的 `lib/unit_log.sh` 輪替（每日 + 14 代）。每天一份 `deploy_offline_*.log` 沒有任何清理規則涵蓋，而那個目錄也不會被收上岸 |
 | 身分檔無效時中止 | 沒有身分就判不出實體 IPC，會在錯的機器上裝錯的東西 |

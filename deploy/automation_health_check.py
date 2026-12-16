@@ -654,7 +654,8 @@ def unit_except_vessels(source: Optional[Path]) -> Set[str]:
 def unit_na_reason(unit: str, role: str, vessel: str = "") -> Optional[str]:
     """本機不適用這支 unit 的原因；適用則回 None。
 
-    三道閘門與 scheduler/install_timers.sh 的 unit_applicability() 是同一份契約,
+    四道閘門(BaseIPC、船號、排除船號、依船策略)與 scheduler/install_timers.sh 的
+    unit_applicability() 是同一份契約,
     判定方向也必須一致 —— 巡檢說「該裝」而安裝器說「N/A」,操作者就會被推去重跑一個
     不會改變任何事的安裝器。
     """
@@ -692,7 +693,38 @@ def unit_na_reason(unit: str, role: str, vessel: str = "") -> Optional[str]:
         # 逐字、區分大小寫,與限定那道同一個判讀。
         if known and known in excepted:
             return f"本機船號 {known} 在排除清單,為 N/A（排除船號 {','.join(sorted(excepted))}）"
-    return None
+
+    # 第四道:依船策略停用(scheduler docs/vessel-policy.md)。安裝器的第四道閘門
+    # (install_timers.sh / install_services.sh,以及每日補裝的 install_services.sh --policy-off)
+    # 判 N/A 後停用並移除;巡檢不看的話,每一台被策略停用的機器都會被報成「尚未安裝」FAIL ——
+    # 2026-12 船隊預設停用 ECDIS 截圖之後就是全船隊一起紅。
+    return unit_policy_reason(unit, vessel)
+
+
+#: 依船策略的判定腳本。與安裝器用同一支,判定方向(fail-open)也就一樣。
+POLICY_CHECKER = SERVICES_DIR / "require_policy.sh"
+
+
+def unit_policy_reason(unit: str, vessel: str = "") -> Optional[str]:
+    """這支 unit 被依船策略停用時回原因(require_policy.sh 印的那一行),否則 None。
+
+    **fail-open**,與 require_policy.sh 本身相同:腳本不在(scheduler 太舊)、跑不起來、逾時、
+    任何非 1 的離開碼 —— 都當成沒被策略停用,照前三道閘門判。舊版 scheduler 沒有這支腳本時,
+    巡檢的判定與改版前完全相同。Python 3.6 相容(船上有 Ubuntu 18.04):不用 capture_output。
+    """
+    if not POLICY_CHECKER.is_file():
+        return None
+    args = ["bash", str(POLICY_CHECKER), unit]
+    if vessel and vessel != "unknown":
+        args.append(vessel)
+    try:
+        proc = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              universal_newlines=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 1:
+        return None
+    return (proc.stdout.strip() or "依船策略停用") + ",為 N/A"
 
 
 def check_unit_sources(role: str = "ipc1", vessel: str = "") -> None:

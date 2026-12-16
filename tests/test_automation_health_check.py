@@ -767,3 +767,116 @@ def test_real_units_have_no_broken_scripts(monkeypatch):
     hc.RESULTS.clear()
     hc.check_exec_scripts("ipc1", "")
     assert [c.status for c in hc.RESULTS if c.section == "scripts"] == ["PASS"]
+
+
+# ---------------------------------------------------------------------------
+# 第四道閘門:依船策略停用(scheduler docs/vessel-policy.md)
+# ---------------------------------------------------------------------------
+# 安裝器(install_timers.sh / install_services.sh,以及每日補裝的 install_services.sh
+# --policy-off)把策略停用的 unit 判 N/A、停用並移除。巡檢不看的話,每台被策略停用的機器
+# 都會被報成「尚未安裝」FAIL —— 2026-12 船隊預設停用 ECDIS 截圖之後就是全船隊一起紅。
+
+
+@pytest.fixture(autouse=True)
+def _no_host_policy(monkeypatch, tmp_path_factory):
+    """預設不讀這台機器真實的策略:CLINK 與船上都有策略檔,測試結果不能跟著它飄。
+    要測策略的測試自己把 POLICY_CHECKER 換成假的判定腳本(fake_policy)。"""
+    monkeypatch.setattr(hc, "POLICY_CHECKER", tmp_path_factory.mktemp("nopolicy") / "absent.sh")
+
+
+@pytest.fixture
+def fake_policy(monkeypatch, tmp_path):
+    """假的 require_policy.sh:$POLICY_OFF 列的 unit 回 1 並印原因,其他回 0;
+    呼叫的參數記在 calls 檔(驗船名有沒有傳)。"""
+    calls = tmp_path / "policy.calls"
+    script = tmp_path / "require_policy.sh"
+    script.write_text(
+        '#!/usr/bin/env bash\n'
+        'printf "%s\\n" "$*" >> "{calls}"\n'
+        'case " $POLICY_OFF " in *" $1 "*) echo "依船策略停用(第 11 版)"; exit 1 ;; esac\n'
+        'exit 0\n'.format(calls=calls),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(hc, "POLICY_CHECKER", script)
+    return calls
+
+
+def test_policy_reason_reports_checker_line(fake_policy, monkeypatch):
+    monkeypatch.setenv("POLICY_OFF", "nssms-x.service")
+    assert hc.unit_policy_reason("nssms-x.service", "WH502") == "依船策略停用(第 11 版),為 N/A"
+    assert hc.unit_policy_reason("nssms-y.service", "WH502") is None
+    assert fake_policy.read_text(encoding="utf-8").splitlines()[0] == "nssms-x.service WH502"
+
+
+def test_policy_reason_does_not_pass_unknown_vessel(fake_policy, monkeypatch):
+    """讀不到船號("" / "unknown")就不傳,讓 require_policy.sh 自己讀身分檔(與安裝器相同)。"""
+    monkeypatch.setenv("POLICY_OFF", "")
+    hc.unit_policy_reason("nssms-x.service", "unknown")
+    hc.unit_policy_reason("nssms-x.service", "")
+    assert fake_policy.read_text(encoding="utf-8").splitlines() == ["nssms-x.service"] * 2
+
+
+@pytest.mark.parametrize("body", ["exit 2", "exit 255", "sleep 0; exit 0", "kill -9 $$"])
+def test_policy_reason_fails_open(monkeypatch, tmp_path, body):
+    """判定腳本出任何錯都當成沒被策略停用 —— 方向與 require_policy.sh 自己相同。"""
+    script = tmp_path / "require_policy.sh"
+    script.write_text("#!/usr/bin/env bash\n{}\n".format(body), encoding="utf-8")
+    monkeypatch.setattr(hc, "POLICY_CHECKER", script)
+    assert hc.unit_policy_reason("nssms-x.service", "WH502") is None
+
+
+def test_policy_reason_without_checker_is_none():
+    """舊版 scheduler 沒有 require_policy.sh:巡檢的判定與改版前完全相同。"""
+    assert hc.unit_policy_reason("nssms-x.service", "WH502") is None
+
+
+@pytest.fixture
+def one_service(monkeypatch, tmp_path):
+    services = tmp_path / "services"
+    services.mkdir()
+    (services / "nssms-ecdis-rtsp-capture.service").write_text(
+        "[Service]\nType=simple\n# NSSMS-BaseIPC=ipc1\nExecStart=/bin/bash %h/nope.sh\n",
+        encoding="utf-8",
+    )
+    units = tmp_path / "units"
+    units.mkdir()
+    monkeypatch.setattr(hc, "SERVICES_DIR", services)
+    monkeypatch.setattr(hc, "TIMERS_DIR", tmp_path / "no-timers")
+    monkeypatch.setattr(hc, "TIMERS", [])
+    monkeypatch.setattr(hc, "USER_UNIT_DIR", units)
+    monkeypatch.setattr(hc, "_COMPACT", True)
+    hc.RESULTS.clear()
+    return units
+
+
+def test_unit_sync_policy_off_and_absent_is_skip(one_service, fake_policy, monkeypatch):
+    monkeypatch.setenv("POLICY_OFF", "nssms-ecdis-rtsp-capture.service")
+    hc.check_unit_sources(role="ipc1", vessel="WH502")
+    sync = {c.name: c for c in hc.RESULTS if c.section == "unit-sync"}
+    check = sync["nssms-ecdis-rtsp-capture.service"]
+    assert check.status == "SKIP", check.detail
+    assert "依船策略停用" in check.detail and "符合預期" in check.detail
+
+
+def test_unit_sync_policy_off_but_still_installed_fails(one_service, fake_policy, monkeypatch):
+    """策略停用卻還裝著:安裝器沒收掉它,要紅(與 BaseIPC N/A 卻殘留同一個判讀)。"""
+    monkeypatch.setenv("POLICY_OFF", "nssms-ecdis-rtsp-capture.service")
+    (one_service / "nssms-ecdis-rtsp-capture.service").write_text("x", encoding="utf-8")
+    hc.check_unit_sources(role="ipc1", vessel="WH502")
+    sync = {c.name: c for c in hc.RESULTS if c.section == "unit-sync"}
+    assert sync["nssms-ecdis-rtsp-capture.service"].status == "FAIL"
+
+
+def test_unit_sync_without_policy_still_requires_install(one_service, fake_policy, monkeypatch):
+    monkeypatch.setenv("POLICY_OFF", "")
+    hc.check_unit_sources(role="ipc1", vessel="WH502")
+    sync = {c.name: c for c in hc.RESULTS if c.section == "unit-sync"}
+    check = sync["nssms-ecdis-rtsp-capture.service"]
+    assert check.status == "FAIL" and "尚未安裝" in check.detail
+
+
+def test_base_ipc_gate_is_checked_before_policy(one_service, fake_policy, monkeypatch):
+    """前三道已經判 N/A 的不必再問策略(每支 unit 一次 bash,巡檢要快)。"""
+    monkeypatch.setenv("POLICY_OFF", "nssms-ecdis-rtsp-capture.service")
+    assert "ipc3" in hc.unit_na_reason("nssms-ecdis-rtsp-capture.service", "ipc3", "WH502")
+    assert not fake_policy.exists()

@@ -1207,6 +1207,95 @@ class UnattendedReconcileTests(unittest.TestCase):
             guard_at, call_at, "無人模式的守衛必須排在 install_services 的變更呼叫之前"
         )
 
+    # --- 常駐服務:無人模式只跑 install_services.sh --policy-off(只停不起) -----------------
+
+    #: 假 install_services.sh。帶 marker 的版本認得 --policy-off(deploy_offline.sh 用 grep
+    #: '--policy-off)' 判斷),不帶的是舊版 scheduler。
+    FAKE_SERVICES = (
+        "#!/usr/bin/env bash\n"
+        'printf "%s\\n" "ARGS[$*]" >> "$(dirname "$0")/calls"\n'
+        "{marker}"
+        'echo "[ OK ] --policy-off 完成：本次停用 {stopped} 支、原本就停用 0 支（其他常駐服務沒有碰）"\n'
+        "exit {rc}\n"
+    )
+
+    def _run_services_stage(self, unattended=1, marker=True, rc=0, stopped=1, installer=True):
+        """在 set -euo pipefail 下對暫存的 share/ 跑 stage_scheduler_units。回傳 (stdout, calls)。"""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        sched = os.path.join(tmp, "share", "scheduler")
+        os.makedirs(sched)
+        with open(os.path.join(sched, "install_timers.sh"), "w") as fh:
+            fh.write("exit 0\n")
+        if installer:
+            with open(os.path.join(sched, "install_services.sh"), "w") as fh:
+                fh.write(self.FAKE_SERVICES.format(
+                    marker="case x in --policy-off) ;; esac\n" if marker else "",
+                    stopped=stopped, rc=rc))
+        script = "\n".join((
+            "set -euo pipefail",
+            'SHARE_DIR="$1"; UNATTENDED={}; CHECK_ONLY=0; DRYRUN_NOTE=""; UNATTENDED_FAIL=0'.format(
+                unattended),
+            'info(){ echo "[INFO] $*"; }; ok(){ echo "[ OK ] $*"; }',
+            'warn(){ echo "[WARN] $*"; }; err(){ echo "[FAIL] $*"; }',
+            "sudo_obtainable(){ return 0; }; ask_yn(){ return 0; }; mutating(){ :; }",
+            "run_rc() { RC=0; \"$@\" || RC=$?; }",
+            'unattended_note_fail(){ [ "$UNATTENDED" -eq 1 ] || return 1; '
+            'UNATTENDED_FAIL=$((UNATTENDED_FAIL+1)); return 0; }',
+            self._stage_body("stage_scheduler_units"),
+            "stage_scheduler_units",
+            'echo "RESULT fail=$UNATTENDED_FAIL services=[$SERVICES_STATUS]"',
+        ))
+        proc = subprocess.run(["bash", "-c", script, "harness", os.path.join(tmp, "share")],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        out = proc.stdout.decode("utf-8")
+        self.assertEqual(proc.returncode, 0, out)
+        calls_path = os.path.join(sched, "calls")
+        calls = open(calls_path, encoding="utf-8").read().splitlines() if os.path.exists(calls_path) else []
+        return out, calls
+
+    def test_unattended_runs_only_policy_off(self):
+        """每日補裝對常駐服務**只**呼叫 --policy-off:停用依船策略停用的,其他服務不重啟。"""
+        out, calls = self._run_services_stage()
+        self.assertEqual(calls, ["ARGS[--policy-off]"], out)
+        self.assertIn("RESULT fail=0 services=[只套用依策略停用：本次停用 1 支、原本就停用 0 支"
+                      "（其他常駐服務不碰）]", out)
+
+    def test_unattended_policy_off_failure_is_recorded(self):
+        """停不下來:記進 UNATTENDED_FAIL(unit 會是 failed,岸端看得到),其餘照跑。"""
+        out, calls = self._run_services_stage(rc=1, stopped=0)
+        self.assertEqual(calls, ["ARGS[--policy-off]"], out)
+        self.assertIn("RESULT fail=1 services=[依策略停用失敗（exit=1）：本次停用 0 支", out)
+
+    def test_unattended_with_old_scheduler_skips_services(self):
+        """scheduler 與 sftp_transfer 各自 OTA:舊版 install_services.sh 不認得 --policy-off
+        (會 exit 2),所以不呼叫它 —— 照舊略過,也不算失敗。"""
+        out, calls = self._run_services_stage(marker=False)
+        self.assertEqual(calls, [], out)
+        self.assertIn("RESULT fail=0 services=[略過（scheduler 太舊，不支援 --policy-off；開機時處理）]", out)
+
+    def test_unattended_without_installer(self):
+        out, calls = self._run_services_stage(installer=False)
+        self.assertIn("RESULT fail=0 services=[略過（找不到安裝腳本）]", out)
+
+    def test_interactive_deploy_still_runs_full_install(self):
+        """人工部署照舊跑完整安裝(enable + restart),不是 --policy-off。"""
+        out, calls = self._run_services_stage(unattended=0)
+        self.assertEqual(calls, ["ARGS[]"], out)
+
+    def test_unattended_branch_never_calls_installer_without_policy_off(self):
+        """靜態:無人模式那一段裡,每一次呼叫 install_services.sh 都帶 --policy-off。
+        行為測試只走得到目前的分支;這一條擋的是日後在那一段多加一個呼叫點。"""
+        body = self._stage_body("stage_scheduler_units")
+        start = body.index('    if [ "$UNATTENDED" -eq 1 ]; then')
+        end = body.index('    elif [ ! -f "$SERVICES_INSTALLER" ]; then', start)
+        branch = body[start:end]
+        calls = [ln for ln in branch.splitlines()
+                 if re.search(r'(bash|run_rc)[^#]*"\$SERVICES_INSTALLER"', ln)]
+        self.assertTrue(calls, "無人模式那一段找不到 --policy-off 的呼叫")
+        for ln in calls:
+            self.assertIn("--policy-off", ln)
+
     def test_single_item_failure_does_not_abort_the_round(self):
         """tmux 裝不起來不該讓 sudoers、群組、polkit 這些無關的項目一起停擺。
         stage_tmux 裡每一個 exit 都必須先問過 unattended_note_fail。"""

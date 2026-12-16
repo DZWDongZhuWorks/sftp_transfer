@@ -96,9 +96,11 @@
 #
 #   與人工部署的差異(其餘完全相同):
 #     * 隱含 --no-launch:絕不碰階段 C(啟動流程),也就不會去搶 launcher 的鎖
-#     * 跳過常駐服務:install_services.sh 是無條件 restart,每天呼叫等於每天重啟
+#     * 不跑常駐服務的完整安裝:install_services.sh 是無條件 restart,每天呼叫等於每天重啟
 #       heartbeat / alarm-controller / board-server / button。那一項由開機時的
-#       update_booster 負責(nssms-reboot 每 5 天,最壞 5 天內收斂)
+#       update_booster 負責(nssms-reboot 每 5 天,最壞 5 天內收斂)。只跑
+#       `install_services.sh --policy-off`:停用依船策略停用的服務(只停不起、其他不碰),
+#       讓岸端停用一支常駐服務約一天內生效,而不是等下一次開機
 #     * 跳過 health_check.py(它跑 pytest 與真正的 SFTP 連線,對每日排程太重)
 #     * 不寫 transcript:改由 unit 外層的 lib/unit_log.sh 輪替(每日 + 14 代)
 #     * 身分檔無效時中止:沒有身分就判不出實體 IPC,會在錯的機器上裝錯的東西
@@ -1772,12 +1774,39 @@ stage_scheduler_units() {
     #     活著時，新 unit 會撞 port。這裡只負責裝。
     echo ""
     if [ "$UNATTENDED" -eq 1 ]; then
-      # install_services.sh 是**無條件 restart**（沒有內容比對，見其檔頭）。每天呼叫
-      # 一次等於每天重啟 heartbeat / alarm-controller / board-server / button。
-      # 這一項不需要每日 reconcile 來補:開機時的 update_booster --apply-only 已經會跑
-      # 它，而 nssms-reboot 每 5 天一次 —— 新增的常駐服務最慢 5 天內就會裝起來。
-      info "--unattended：跳過常駐服務（避免每天重啟；開機時的 update_booster 會處理）。"
-      SERVICES_STATUS="略過（--unattended 不碰常駐服務）"
+      # 無人模式**絕不跑完整安裝**:install_services.sh 是無條件 restart(沒有內容比對,見其
+      # 檔頭),每天呼叫一次等於每天重啟 heartbeat / alarm-controller / board-server / button。
+      # 新增、更新常駐服務仍由開機時的 update_booster --apply-only 負責(nssms-reboot 每 5 天)。
+      #
+      # 例外只有一個方向:**依船策略停用**(scheduler docs/vessel-policy.md §7.5)。
+      # `--policy-off` 只停用並移除策略停用的服務,不安裝、不 enable、不 restart 任何東西,
+      # 其他服務一個指令都不收 —— 所以每天跑也安全。沒有它的話,岸端停用一支常駐服務
+      # (例如 2026-12 新船的 ECDIS 截圖)要等到下一次開機,最長 5 天。恢復(keep / default)
+      # 仍然只在開機:「每天都可能起一支服務」不是每日補裝該有的權限。
+      #
+      # scheduler 與 sftp_transfer 是各自的 OTA task,版本必然會錯開:舊版 install_services.sh
+      # 不認得 --policy-off(會以 exit 2 拒絕),所以先看它認不認得,不認得就照舊略過。
+      if [ ! -f "$SERVICES_INSTALLER" ]; then
+        warn "找不到 $SERVICES_INSTALLER ，略過常駐服務。"
+        SERVICES_STATUS="略過（找不到安裝腳本）"
+      elif ! grep -qF -- '--policy-off)' "$SERVICES_INSTALLER"; then
+        info "--unattended：跳過常駐服務（scheduler 還不支援 --policy-off；開機時的 update_booster 會處理）。"
+        SERVICES_STATUS="略過（scheduler 太舊，不支援 --policy-off；開機時處理）"
+      else
+        info "--unattended：常駐服務只套用依船策略停用（--policy-off；其他服務不碰、不重啟）。"
+        PO_RC=0
+        PO_OUT="$(bash "$SERVICES_INSTALLER" --policy-off 2>&1)" || PO_RC=$?
+        printf '%s\n' "$PO_OUT"
+        # 摘要行的字樣是 install_services.sh --policy-off 的介面(scheduler 的
+        # tests/test_install_services.sh 3c 釘著),兩邊要一起改。
+        PO_SUM="$(printf '%s\n' "$PO_OUT" | grep -o '本次停用 [0-9]* 支、原本就停用 [0-9]* 支' | tail -1 || true)"
+        if [ "$PO_RC" -eq 0 ]; then
+          SERVICES_STATUS="只套用依策略停用：${PO_SUM:-完成}（其他常駐服務不碰）"
+        else
+          SERVICES_STATUS="依策略停用失敗（exit=$PO_RC）${PO_SUM:+：$PO_SUM}"
+          unattended_note_fail "常駐服務的依策略停用失敗（install_services.sh --policy-off exit=$PO_RC）" || true
+        fi
+      fi
     elif [ ! -f "$SERVICES_INSTALLER" ]; then
       warn "找不到 $SERVICES_INSTALLER ，略過常駐服務安裝。"
       SERVICES_STATUS="略過（找不到安裝腳本）"

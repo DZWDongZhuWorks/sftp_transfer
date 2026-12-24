@@ -45,6 +45,8 @@
 #     8d) install_ffmpeg_offline.sh → 把 static/ffmpeg/ 的 musl 完全靜態 ffmpeg / ffprobe 裝到
 #         /usr/local/bin(需密碼;不問 [Y/n];全船帳號共用)。radar 長錄影要它的 libx264rgb;
 #         船上沒有網路可以 apt install。不是部署的必要條件:失敗只記錄,不中止。
+#     8e) scheduler 的 cleanup_legacy_ipc3.sh → 18.04 / mic-730ai 的 IPC-3 清掉舊 crontab 與
+#         巢狀的舊 WH_system(不需要密碼;只在 --unattended 做,人工部署只回報)。
 #      9) install_setup_ssh_key.sh → 照片同步的免密碼登入(**僅實體 IPC-2**)。
 #         這一步輸入的是**遠端主機的密碼**(給 ssh-copy-id),不是本機 sudo。
 #         nssms-download-photos.timer 每 4 小時跑 script/download_photos.sh,而它以
@@ -206,6 +208,8 @@ APT_REPAIR_STATUS="未執行"
 TEAMVIEWER_STATUS="未執行"
 # 停用 GNOME tracker 的結果。同上:兩份總結都會讀它,stage_gnome_tracker 有好幾個提早 return 的出口。
 TRACKER_STATUS="未執行"
+# 18.04 IPC-3 舊系統殘留的清除結果。同上。
+LEGACY_IPC3_STATUS="未執行"
 # 靜態 ffmpeg 的安裝結果。同上:兩份總結都會讀它,stage_ffmpeg 有好幾個提早 return 的出口。
 FFMPEG_STATUS="未執行"
 # booster(sftp_transfer / scheduler)的版本與完整性。同上:兩份總結都會讀它們。
@@ -2013,6 +2017,47 @@ stage_teamviewer() {
   esac
 }
 
+# --- 18.04 IPC-3 的舊系統殘留(scheduler/cleanup_legacy_ipc3.sh)--------------
+# 清掉 mic-730ai 的舊 crontab,再刪 ~/Documents/schedule 底下巢狀的舊 WH_system。適不適用
+# (實體 IPC-3、Ubuntu 18.04、mic-730ai)與動作全在那支腳本,這裡只把離開碼翻成總結的一欄。
+# 【只在無人模式做】不可逆的刪除不夾在人工部署裡;人工部署只回報現況。
+# 【不需要 sudo】所以沒有 sudo_obtainable 閘門 —— 這批機器多數正好沒有密碼檔。
+# 【不是部署的必要條件】任何結果都 return。8 = 資料夾還有程式在用、明天再試,不算失敗。
+stage_legacy_ipc3() {
+  local cleaner="${SHARE_DIR}/scheduler/cleanup_legacy_ipc3.sh"
+  LEGACY_IPC3_STATUS="未執行"
+  echo ""
+  info "檢查 18.04 IPC-3 的舊系統殘留..."
+  if [ ! -f "$cleaner" ]; then
+    LEGACY_IPC3_STATUS="略過(這版 scheduler 沒有 cleanup_legacy_ipc3.sh)"
+    info "$LEGACY_IPC3_STATUS"
+    return
+  fi
+  run_rc bash "$cleaner" --status
+  case "$RC" in
+    0) LEGACY_IPC3_STATUS="已清完"; return ;;
+    6) LEGACY_IPC3_STATUS="不適用"; return ;;
+    5) ;;
+    *)
+      LEGACY_IPC3_STATUS="無法判斷(--status exit=$RC)"
+      unattended_note_fail "舊系統殘留的判斷失敗(--status exit=$RC)" || true
+      return ;;
+  esac
+  if [ "$CHECK_ONLY" -eq 1 ] || [ "$UNATTENDED" -ne 1 ]; then
+    LEGACY_IPC3_STATUS="待清除(由每日補裝處理)"
+    return
+  fi
+  mutating "清除舊 crontab 與舊 WH_system"
+  run_rc bash "$cleaner"
+  case "$RC" in
+    0) LEGACY_IPC3_STATUS="本次清除完成"; ok "舊系統殘留已清除。" ;;
+    8) LEGACY_IPC3_STATUS="crontab 已清;資料夾還有程式在用,明天再試" ;;
+    *) LEGACY_IPC3_STATUS="清除失敗(exit=$RC)"
+       err "舊系統殘留清除失敗(exit=$RC);明天這一輪會再試。"
+       unattended_note_fail "舊系統殘留清除失敗(exit=$RC)" || true ;;
+  esac
+}
+
 # --- 停用 GNOME tracker(scheduler/install_gnome_tracker_off.sh)--------------
 # 理由在 scheduler 的 docs/health-recorder.md §0.1:2026-11 四艘凍結的 IPC-1 共 13 次主碟 eMMC 寫回逾時
 # (mmc0: cache flush error -110),每一次都緊跟在 GNOME 檔案索引器 tracker 結束之後。
@@ -2671,6 +2716,7 @@ stage_summary() {
   printf "  TeamViewer 更新 ：%s\n" "$TEAMVIEWER_STATUS"
   printf "  GNOME tracker   ：%s\n" "$TRACKER_STATUS"
   printf "  ffmpeg          ：%s\n" "$FFMPEG_STATUS"
+  printf "  舊系統殘留      ：%s\n" "$LEGACY_IPC3_STATUS"
   printf "  照片同步金鑰    ：%s\n" "$SSH_KEY_STATUS"
   [ "$RUN_HEALTH" -eq 1 ] && printf "  健康檢查        ：%s\n" \
     "$( [ "$HEALTH_RC" -eq 0 ] && echo HEALTHY || echo "有問題（exit=$HEALTH_RC）" )"
@@ -2772,6 +2818,7 @@ stage_summary_unattended() {
   printf "  TeamViewer 更新 ：%s\n" "${TEAMVIEWER_STATUS:-未執行}"
   printf "  GNOME tracker   ：%s\n" "${TRACKER_STATUS:-未執行}"
   printf "  ffmpeg          ：%s\n" "${FFMPEG_STATUS:-未執行}"
+  printf "  舊系統殘留      ：%s\n" "${LEGACY_IPC3_STATUS:-未執行}"
   printf "  照片同步金鑰    ：%s\n" "${SSH_KEY_STATUS:-未執行}"
   echo "──────────────────────────────"
   if [ "$UNATTENDED_FAIL" -gt 0 ]; then
@@ -2943,6 +2990,7 @@ main() {
   stage_teamviewer                   # A8b TeamViewer 更新（依船策略;scheduler/install_teamviewer.sh）
   stage_gnome_tracker                # A8c 停用 GNOME tracker（依船策略;scheduler/install_gnome_tracker_off.sh）
   stage_ffmpeg                       # A8d 靜態 ffmpeg 到 /usr/local/bin（radar 長錄影;deploy/install_ffmpeg_offline.sh）
+  stage_legacy_ipc3                  # A8e 18.04 IPC-3 的舊 crontab / 舊 WH_system（scheduler/cleanup_legacy_ipc3.sh）
   stage_ssh_key                      # A9 照片同步的 SSH 金鑰（僅實體 IPC-2）
   stage_launch_decision              # A10 只收集決定，執行在階段 C
 

@@ -1460,6 +1460,55 @@ class UnattendedReconcileTests(unittest.TestCase):
         self.assertIn('TRACKER_STATUS="未執行"\n', self.SOURCE.split("stage_gnome_tracker() {")[0],
                       "set -u 下兩份總結都會讀它:要在 file scope 先給值")
 
+    # --- 18.04 IPC-3 的舊系統殘留(A8e)----------------------------------------
+
+    def _run_legacy_stage(self, status_rc, run_rc, unattended=1, present=True):
+        """在假的 share/ 底下實跑 stage;假的清理腳本把每次呼叫記下來。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            sched = Path(tmp) / "scheduler"
+            sched.mkdir()
+            if present:
+                (sched / "cleanup_legacy_ipc3.sh").write_text(
+                    'echo "call:${1:-run}" >> "%s/calls"\n'
+                    '[ "${1:-}" = --status ] && exit %d\nexit %d\n' % (tmp, status_rc, run_rc))
+            script = "\n".join([
+                "set -euo pipefail", 'SHARE_DIR="%s"' % tmp, "CHECK_ONLY=0; UNATTENDED=%d" % unattended,
+                "info(){ :; }; ok(){ :; }; err(){ :; }; mutating(){ :; }; FAILS=0",
+                "unattended_note_fail(){ FAILS=$((FAILS+1)); }",
+                'run_rc() { RC=0; "$@" || RC=$?; }',
+                self._stage_body("stage_legacy_ipc3"),
+                "stage_legacy_ipc3", 'echo "S=$LEGACY_IPC3_STATUS F=$FAILS"'])
+            proc = subprocess.run(["bash", "-c", script], stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, universal_newlines=True)
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            calls = Path(tmp) / "calls"
+            return proc.stdout, calls.read_text().split() if calls.exists() else []
+
+    def test_legacy_ipc3_stage_maps_exit_codes(self):
+        both = ["call:--status", "call:run"]
+        for status_rc, rc, text, fails, calls in (
+                (5, 0, "本次清除完成", 0, both), (5, 8, "明天再試", 0, both),
+                (5, 1, "清除失敗", 1, both), (0, 0, "已清完", 0, both[:1]),
+                (6, 0, "不適用", 0, both[:1]), (1, 0, "無法判斷", 1, both[:1])):
+            with self.subTest(status_rc=status_rc, rc=rc):
+                out, got = self._run_legacy_stage(status_rc, rc)
+                self.assertIn(text, out)
+                self.assertIn("F=%d" % fails, out)
+                self.assertEqual(got, calls)
+
+    def test_legacy_ipc3_only_deletes_when_unattended(self):
+        out, calls = self._run_legacy_stage(5, 0, unattended=0)
+        self.assertIn("待清除", out)
+        self.assertEqual(calls, ["call:--status"])
+        self.assertIn("略過", self._run_legacy_stage(5, 0, present=False)[0])
+
+    def test_legacy_ipc3_is_wired_and_in_both_summaries(self):
+        self.assertLess(self.SOURCE.index("  stage_legacy_ipc3  "),
+                        self.SOURCE.index("  stage_launch_decision  "))
+        for summary in ("stage_summary", "stage_summary_unattended"):
+            self.assertIn("LEGACY_IPC3_STATUS", self._stage_body(summary), summary)
+        self.assertIn('LEGACY_IPC3_STATUS="未執行"\n', self.SOURCE.split("stage_legacy_ipc3() {")[0])
+
     # --- booster 完整性 / 版本(A1b)-------------------------------------------
 
     def test_booster_integrity_never_aborts_the_round(self):

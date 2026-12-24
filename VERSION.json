@@ -1,5 +1,5 @@
 {
-  "version": "0.36.0",
-  "date": "2026-12-16",
-  "notes": "每日補裝(deploy_offline.sh --unattended)對常駐服務改成只跑 scheduler 的 install_services.sh --policy-off:停用並移除依船策略停用的服務,不安裝、不 enable、不 restart 任何東西,其他服務一個指令都不收。原本整段略過,岸端停用一支常駐服務(例如 2026-12 船隊預設停用的 ECDIS 截圖)要等下一次開機,最長 5 天;現在約一天。舊版 scheduler 的 install_services.sh 不認得 --policy-off,先用 grep 偵測,不認得就照舊略過。automation_health_check 的 unit_na_reason 加第四道閘門(依船策略,呼叫同一支 require_policy.sh,fail-open):策略停用且未安裝 = SKIP,不再報「尚未安裝」FAIL。需要 scheduler v0.129.0。"
+  "version": "0.37.0",
+  "date": "2026-12-24",
+  "notes": "deploy_offline.sh 新增 stage_legacy_ipc3(A8e):呼叫 scheduler 的 cleanup_legacy_ipc3.sh,在 Ubuntu 18.04 / mic-730ai 的 IPC-3 上清掉舊 crontab 與巢狀的舊 WH_system。只在 --unattended 執行;不需要 sudo;失敗只記錄不中止;舊版 scheduler 沒有這支腳本時略過。需要 scheduler v0.130.0。"
 }

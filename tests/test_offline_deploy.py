@@ -1509,6 +1509,35 @@ class UnattendedReconcileTests(unittest.TestCase):
             self.assertIn("LEGACY_IPC3_STATUS", self._stage_body(summary), summary)
         self.assertIn('LEGACY_IPC3_STATUS="未執行"\n', self.SOURCE.split("stage_legacy_ipc3() {")[0])
 
+    # --- IPC-3 一次性舷梯截圖 --------------------------------------------------
+
+    def test_gangway_snapshot_stage_maps_exit_codes(self):
+        for rc, text, fails in ((0, "已完成", 0), (6, "不適用", 0), (7, "不再試", 0),
+                                (1, "失敗", 1), (None, "略過", 0)):
+            with self.subTest(rc=rc), tempfile.TemporaryDirectory() as tmp:
+                sched = Path(tmp) / "scheduler"
+                sched.mkdir()
+                if rc is not None:
+                    (sched / "gangway_snapshot_once.sh").write_text("exit %d\n" % rc)
+                script = "\n".join([
+                    "set -euo pipefail", 'SHARE_DIR="%s"; FAILS=0' % tmp, "info(){ :; }",
+                    "unattended_note_fail(){ FAILS=$((FAILS+1)); }",
+                    'run_rc() { RC=0; "$@" || RC=$?; }',
+                    self._stage_body("stage_gangway_snapshot"),
+                    "stage_gangway_snapshot", 'echo "S=$GANGWAY_STATUS F=$FAILS"'])
+                proc = subprocess.run(["bash", "-c", script], stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, universal_newlines=True)
+                self.assertEqual(proc.returncode, 0, proc.stdout)
+                self.assertIn(text, proc.stdout)
+                self.assertIn("F=%d" % fails, proc.stdout)
+
+    def test_gangway_snapshot_runs_last_and_only_unattended(self):
+        self.assertIn('  if [ "$UNATTENDED" -eq 1 ]; then\n    stage_gangway_snapshot ', self.SOURCE)
+        self.assertEqual(self.SOURCE.count("\n    stage_gangway_snapshot "), 1)
+        self.assertLess(self.SOURCE.index("  stage_automation_check\n"),
+                        self.SOURCE.index("    stage_gangway_snapshot "))
+        self.assertIn("GANGWAY_STATUS", self._stage_body("stage_summary_unattended"))
+
     # --- booster 完整性 / 版本(A1b)-------------------------------------------
 
     def test_booster_integrity_never_aborts_the_round(self):

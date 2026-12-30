@@ -1,5 +1,5 @@
 {
-  "version": "0.37.0",
-  "date": "2026-12-24",
-  "notes": "deploy_offline.sh 新增 stage_legacy_ipc3(A8e):呼叫 scheduler 的 cleanup_legacy_ipc3.sh,在 Ubuntu 18.04 / mic-730ai 的 IPC-3 上清掉舊 crontab 與巢狀的舊 WH_system。只在 --unattended 執行;不需要 sudo;失敗只記錄不中止;舊版 scheduler 沒有這支腳本時略過。需要 scheduler v0.130.0。"
+  "version": "0.38.0",
+  "date": "2026-12-30",
+  "notes": "deploy_offline.sh 新增 stage_gangway_snapshot:每日補裝的最後呼叫 scheduler 的 gangway_snapshot_once.sh,在船上的 IPC-3 執行一次攝影機截圖並上傳到 /fleet/check_img/<船名>/nsms/snapshot/。只在 --unattended 執行;不需要 sudo;失敗只記錄不中止;舊版 scheduler 沒有這支腳本時略過。需要 scheduler v0.132.0。"
 }

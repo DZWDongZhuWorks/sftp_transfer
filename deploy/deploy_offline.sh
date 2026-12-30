@@ -47,6 +47,8 @@
 #         船上沒有網路可以 apt install。不是部署的必要條件:失敗只記錄,不中止。
 #     8e) scheduler 的 cleanup_legacy_ipc3.sh → 18.04 / mic-730ai 的 IPC-3 清掉舊 crontab 與
 #         巢狀的舊 WH_system(不需要密碼;只在 --unattended 做,人工部署只回報)。
+#         另有一次性的 scheduler/gangway_snapshot_once.sh(IPC-3 截舷梯等攝影機並回傳),
+#         排在 --unattended 的最後、總結之前(要連攝影機,可能跑好幾分鐘)。
 #      9) install_setup_ssh_key.sh → 照片同步的免密碼登入(**僅實體 IPC-2**)。
 #         這一步輸入的是**遠端主機的密碼**(給 ssh-copy-id),不是本機 sudo。
 #         nssms-download-photos.timer 每 4 小時跑 script/download_photos.sh,而它以
@@ -210,6 +212,8 @@ TEAMVIEWER_STATUS="未執行"
 TRACKER_STATUS="未執行"
 # 18.04 IPC-3 舊系統殘留的清除結果。同上。
 LEGACY_IPC3_STATUS="未執行"
+# IPC-3 一次性舷梯截圖的結果。同上(只有無人模式的總結會讀)。
+GANGWAY_STATUS="未執行"
 # 靜態 ffmpeg 的安裝結果。同上:兩份總結都會讀它,stage_ffmpeg 有好幾個提早 return 的出口。
 FFMPEG_STATUS="未執行"
 # booster(sftp_transfer / scheduler)的版本與完整性。同上:兩份總結都會讀它們。
@@ -2058,6 +2062,30 @@ stage_legacy_ipc3() {
   esac
 }
 
+# --- IPC-3 一次性舷梯截圖(scheduler/gangway_snapshot_once.sh)------------------
+# 適不適用、做過沒有、最多試幾次全在那支腳本,這裡只把離開碼翻成總結的一欄。不需要 sudo。
+# 【排在最後】連不上的攝影機要等逾時,最長約 15 分鐘;放前面會吃掉其他步驟的 TimeoutStartSec。
+# 【不是部署的必要條件】任何結果都 return。只在 --unattended 呼叫。
+stage_gangway_snapshot() {
+  local runner="${SHARE_DIR}/scheduler/gangway_snapshot_once.sh"
+  GANGWAY_STATUS="未執行"
+  echo ""
+  info "檢查 IPC-3 的一次性舷梯截圖..."
+  if [ ! -f "$runner" ]; then
+    GANGWAY_STATUS="略過(這版 scheduler 沒有 gangway_snapshot_once.sh)"
+    info "$GANGWAY_STATUS"
+    return
+  fi
+  run_rc bash "$runner"
+  case "$RC" in
+    0) GANGWAY_STATUS="已完成" ;;
+    6) GANGWAY_STATUS="不適用" ;;
+    7) GANGWAY_STATUS="試了 3 次都沒成功,不再試" ;;
+    *) GANGWAY_STATUS="失敗(exit=$RC)"
+       unattended_note_fail "舷梯截圖失敗(exit=$RC)" || true ;;
+  esac
+}
+
 # --- 停用 GNOME tracker(scheduler/install_gnome_tracker_off.sh)--------------
 # 理由在 scheduler 的 docs/health-recorder.md §0.1:2026-11 四艘凍結的 IPC-1 共 13 次主碟 eMMC 寫回逾時
 # (mmc0: cache flush error -110),每一次都緊跟在 GNOME 檔案索引器 tracker 結束之後。
@@ -2819,6 +2847,7 @@ stage_summary_unattended() {
   printf "  GNOME tracker   ：%s\n" "${TRACKER_STATUS:-未執行}"
   printf "  ffmpeg          ：%s\n" "${FFMPEG_STATUS:-未執行}"
   printf "  舊系統殘留      ：%s\n" "${LEGACY_IPC3_STATUS:-未執行}"
+  printf "  舷梯截圖        ：%s\n" "${GANGWAY_STATUS:-未執行}"
   printf "  照片同步金鑰    ：%s\n" "${SSH_KEY_STATUS:-未執行}"
   echo "──────────────────────────────"
   if [ "$UNATTENDED_FAIL" -gt 0 ]; then
@@ -3016,6 +3045,7 @@ main() {
   stage_automation_check
 
   if [ "$UNATTENDED" -eq 1 ]; then
+    stage_gangway_snapshot           # IPC-3 一次性舷梯截圖 —— 刻意排在最後（見該函式）
     stage_summary_unattended
     # 離開碼是這支 timer 唯一能讓岸上「不必讀 log 就知道出事」的管道 —— transcript
     # 不上岸、journald 重開機就清空，所以這裡刻意**不**比照正式部署固定回 0。
